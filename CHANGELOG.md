@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0-g9n9n — 2026-11-26（tomyiyi fork）
+
+- 反应速度埋点：语音松开时输出「首包延迟」与「HID→ATVV 通道时序」，量化端到端响应与两条 BLE 通道的到达先后（`⏱` 日志行）。
+- 链路保温调优：低延迟偏好重置间隔 2.5s → 1.0s（纯本地调用零空口代价）；保温触发 3s → 2s、间隔 6s → 4s。
+- 新增面向公众的完整技术报告 [docs/G9N9N-FIELD-REPORT.md](docs/G9N9N-FIELD-REPORT.md)：硬件批次分水岭、五个故障的抓包取证与根因、GitHub 同类项目横向对比、可复用方法论。README 已接入导航。
+
 ## 1.1.0-g9n9n — 2026-11-26（tomyiyi fork）
 
 基于上游 `x402spark-jpg/google-remote-voice-mac-enhanced` v1.0.2 的实机迭代，面向 **G9N9N / Chromecast Voice Remote（VID 0x18D1 / PID 0x9450 / 固件 0.0.1）** + 微信输入法「按住说话」。完整说明见 [docs/G9N9N-ITERATION.md](docs/G9N9N-ITERATION.md)。

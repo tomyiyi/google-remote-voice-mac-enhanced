@@ -48,6 +48,7 @@
 > - **实测**：零包率 40% → 0%，语音 62.4–62.9 包/秒，`kill -9` 后 10 秒自动恢复。
 > - **排障**：`bash scripts/grv-doctor`（`--fix` 自动修实例/备份）。
 > - 详情与卸载步骤见 [docs/G9N9N-ITERATION.md](docs/G9N9N-ITERATION.md)，变更见 [CHANGELOG](CHANGELOG.md)。
+> - 📖 **想深入理解原理与踩坑？** 推荐 [G9N9N 实机排障全记录](docs/G9N9N-FIELD-REPORT.md)：硬件批次识别、五个故障的抓包取证与根因、GitHub 同类项目横向对比、可复用方法论。
 
 <table>
 <tr>
