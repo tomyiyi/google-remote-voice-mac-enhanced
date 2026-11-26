@@ -80,7 +80,9 @@ final class Engine: ObservableObject {
     // 反应速度埋点：区分两条 BLE 通道谁先到（HID 报告 vs ATVV 0x04）
     private var voiceFirstPressAt = 0.0   // 物理首次按下（任一通道），用于量化端到端延迟
     private var hidVoicePressAt = 0.0     // HID 语音报告(0x3E)到达时刻
+    private var hidVoicePressRecorded = false // 本次按住是否已记录 HID 时刻（不受 voiceHidDown 影响）
     private var atvvPressAt = 0.0         // ATVV 0x04 到达时刻（发 Fn 的触发点）
+    private var micRequestAt = 0.0        // 遥控器 0x08 开麦请求到达时刻（App 回 0x0C00 后才推流）
     // 「一直焐着」：hint 纯本地零空口代价可高频；warm 会产生空口流量，适度加密但仍错开音频。
     private static let linkHintInterval: TimeInterval = 1.0
     private static let linkWarmIdle: TimeInterval = 2
@@ -458,6 +460,7 @@ final class Engine: ObservableObject {
                 }
                 if !handshakeReady { handshakeReady = true; L("语音握手完成（帧长 \(frameSize)），随时可用") }
             case 0x08:   // 请求开麦：必须回 0C 00，否则没有音频流
+                if micRequestAt == 0 { micRequestAt = ProcessInfo.processInfo.systemUptime }
                 if isGoogleRemote, let cm { _ = GoogleVoiceLink.request(central: cm, peripheral: p, lowLatency: true) }
                 if let tx = tx {
                     let wt: CBCharacteristicWriteType = tx.properties.contains(.write) ? .withResponse : .withoutResponse
@@ -514,13 +517,22 @@ final class Engine: ObservableObject {
             L("语音键松开")
             let elapsed = max(0, voiceRXEnded - voiceRXBegan)
             L(String(format: "语音接收统计：%d 包 / %.2f 秒（%.1f 包/秒），长录音保活 %d 次", voiceRXCount, elapsed, elapsed > 0 ? Double(max(0, voiceRXCount - 1)) / elapsed : 0, voiceSession.sentCount))
-            // 反应速度埋点：首包延迟 = 首包到达 - 物理首次按下；通道时序 = ATVV0x04 相对 HID 报告
+            // 反应速度埋点（v1.2.1 定稿）：如实呈现 0x011B/固件0.0.1 的实测事实——
+            // 该批次只走 ATVV 单通道：语音键无独立 HID 报告、无 0x08 开麦请求，0x04 后直接推流。
+            // 因此首包延迟 = 遥控器麦克风物理启动 + BLE 连接唤醒，App 侧无可压缩等待。
+            // 早期版本的 -1.000 / +0.000 是「该事件未出现」的哨兵值，不是时间，已改为文字标注避免误读。
             if voiceFirstPressAt > 0 {
                 let first = voiceRXBegan > 0 ? voiceRXBegan - voiceFirstPressAt : -1
-                let chan = (hidVoicePressAt > 0 && atvvPressAt > 0) ? atvvPressAt - hidVoicePressAt : 0
-                L(String(format: "⏱ 首包延迟 %.3f 秒，通道序 HID→ATVV %+.3f 秒（负=ATVV先，正=HID先）", first, chan))
+                let chanText = (hidVoicePressAt > 0 && atvvPressAt > 0)
+                    ? String(format: "HID→ATVV %+.3fs", atvvPressAt - hidVoicePressAt)
+                    : "仅ATVV单通道（无HID报告）"
+                let hsText = micRequestAt > 0
+                    ? String(format: "0x04→0x08 %.3fs", micRequestAt - atvvPressAt)
+                    : "无0x08请求（固件直接推流）"
+                L(String(format: "⏱ 首包 %.3fs │ %@ │ %@ → 物理下限，App侧无可压缩等待",
+                         first, chanText, hsText))
             }
-            voiceFirstPressAt = 0; hidVoicePressAt = 0; atvvPressAt = 0
+            voiceFirstPressAt = 0; hidVoicePressAt = 0; hidVoicePressRecorded = false; atvvPressAt = 0; micRequestAt = 0
             voiceTarget = nil
         }
     }
@@ -826,8 +838,11 @@ final class Engine: ObservableObject {
         }
         if usage == HIDMap.voiceUsage {
             // 语音键的原生报告：吞掉（BLE 通道已负责发所录制的键），避免触发系统听写
-            if !voiceHidDown {
+            // v1.2.1 修复：原判断 !voiceHidDown 会被 ATVV 路径提前置 true 吞掉 HID 时刻，
+            // 导致「通道序」恒为 0。改用独立的本次按住标志，两条通道各自记录。
+            if !hidVoicePressRecorded {
                 hidVoicePressAt = now
+                hidVoicePressRecorded = true
                 if voiceFirstPressAt == 0 { voiceFirstPressAt = now }
             }
             voiceHidDown = true
