@@ -19,6 +19,16 @@ import UniformTypeIdentifiers
     private var terminalRecord = false
     private var session = UUID()
 
+    // 免密提权通道：安装脚本会把 helper 复制到 root 私有的 /usr/local/libexec/grv-capture，
+    // 并在 /etc/sudoers.d/ 写入 NOPASSWD 规则，同时落下这个标记文件。
+    // 标记存在 = 走 sudo -n（零弹窗）；不存在 = 回退 osascript 管理员授权。
+    static let privilegedHelperPath = "/usr/local/libexec/grv-capture"
+    static let passwordlessMarkerPath = "/usr/local/etc/grv-nopasswd"
+    static var hasPasswordlessSudo: Bool {
+        FileManager.default.isExecutableFile(atPath: privilegedHelperPath)
+            && FileManager.default.fileExists(atPath: passwordlessMarkerPath)
+    }
+
     static var packetLogger: URL? {
         let fm = FileManager.default
         let paths = [UserDefaults.standard.string(forKey: "GooglePacketLoggerPath"),
@@ -57,10 +67,22 @@ import UniformTypeIdentifiers
             guard FileManager.default.createFile(atPath: output.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { throw CocoaError(.fileWriteUnknown) }
             self.directory = directory; reader = try FileHandle(forReadingFrom: output)
             // "46,2B"：两种已实测的 G9N9N 输入报告布局（见 GooglePacketDecoder 注释）。
-            let command = [helper.path, cli.path, output.path, String(ProcessInfo.processInfo.processIdentifier), peripheralID, "46,2B"].map(Self.quote).joined(separator: " ")
-            let appleString = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-            let process = Process(); process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-e", "do shell script \"exec \(appleString)\" with administrator privileges"]
+            let sessionArgs = [cli.path,
+                               output.path,
+                               String(ProcessInfo.processInfo.processIdentifier),
+                               peripheralID,
+                               "46,2B"]
+            let process = Process()
+            if Self.hasPasswordlessSudo {
+                // 免密通道：直接 exec root 私有 helper，全程无弹窗。
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+                process.arguments = ["-n", Self.privilegedHelperPath] + sessionArgs
+            } else {
+                let command = ([helper.path] + sessionArgs).map(Self.quote).joined(separator: " ")
+                let appleString = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                process.arguments = ["-e", "do shell script \"exec \(appleString)\" with administrator privileges"]
+            }
             process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
             process.terminationHandler = { [weak self] process in
                 let code = process.terminationStatus

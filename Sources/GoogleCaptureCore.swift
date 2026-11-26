@@ -39,8 +39,9 @@ struct GooglePacketDecoder {
             connection = handle
             return GoogleCaptureRecord(kind: "connected")
         }
-        guard connection == handle else { return nil }
+        // 断开事件：只在断开句柄与当前句柄一致时上报，避免新链路已建立后又被旧句柄的断开事件清掉状态。
         if (kind == "HCI Event" && body.hasPrefix("Disconnection Complete")) || (kind == "Config" && body.hasPrefix("Disconnected:")) {
+            guard connection == nil || connection == handle else { return nil }
             connection = nil
             return GoogleCaptureRecord(kind: "disconnected")
         }
@@ -49,6 +50,10 @@ struct GooglePacketDecoder {
         let description = body as NSString
         guard let attribute = UInt16(description.substring(with: match.range(at: 1)).dropFirst(2), radix: 16),
               attributes.contains(attribute) else { return nil }
+        // G9N9N 掉线重连会分配新的连接句柄（实测 0x4A → 0x4C → 0x4E），而 PacketLogger 不会补发
+        // Connected: 行。旧实现用 connection == handle 做闸门，重连后句柄对不上就把全部按键静默丢弃，
+        // 呈现为「只有语音键能用」。设备身份已由上方行正则中的设备名锁定，这里改为跟随最新句柄。
+        if connection != handle { connection = handle }
         let hex = description.substring(with: match.range(at: 2)).replacingOccurrences(of: " ", with: "")
         if attribute == 0x46 {
             return decodeIndexArray(hex)

@@ -9,6 +9,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var settingsWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // 单实例保护：同 bundle id 已有别的实例在跑（典型场景是备份副本被误启动），
+        // 直接退出。两个进程会争抢 HID 独占，表现就是「权限又掉了 / 按键没反应」。
+        if let bid = Bundle.main.bundleIdentifier {
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+            if !others.isEmpty {
+                let pids = others.map { String($0.processIdentifier) }.joined(separator: ",")
+                NSLog("GoogleRemoteVoice: 已有实例在运行 (pid %@)，本实例退出", pids)
+                exit(0)
+            }
+        }
         engine.start()
         NSApp.setActivationPolicy(.accessory)   // menu-bar app, no Dock icon
 

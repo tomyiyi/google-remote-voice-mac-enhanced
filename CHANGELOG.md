@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.0-g9n9n — 2026-11-26（tomyiyi fork）
+
+基于上游 `x402spark-jpg/google-remote-voice-mac-enhanced` v1.0.2 的实机迭代，面向 **G9N9N / Chromecast Voice Remote（VID 0x18D1 / PID 0x9450 / 固件 0.0.1）** + 微信输入法「按住说话」。完整说明见 [docs/G9N9N-ITERATION.md](docs/G9N9N-ITERATION.md)。
+
+- 修复 BLE 重连后连接句柄变化（`0x4A → 0x4C → 0x4E`）导致普通按键被全部静默丢弃的问题：设备身份改由设备名锁定并跟随最新句柄，旧句柄的断开事件不再清掉新链路。现象是「只有语音键有用」。
+- 修复 Fn 合成键不被微信输入法识别：改用带 `kCGEventFlagMaskSecondaryFn` 的 `flagsChanged` 事件。
+- 呼叫速度：零包判定 3s → 1.2s（停流判定保留 3s），零包最多自动重开麦 2 次；空闲 3s 后每 6s 发一次 ATVV 能力请求保温，2.5s 重置低延迟偏好。实测零包率 40% → 0%，包速率 62.4–62.9/s。
+- 修复权限「自己掉」：根因是备份副本被重新拉起争抢 HID 独占。加单实例锁，重复实例直接退出。
+- 开机自启 + 免密提权：`install-autostart.sh` 安装 root 私有 helper、仅对该二进制生效的 sudoers NOPASSWD 规则与 LaunchAgent（`RunAtLoad` + `KeepAlive{SuccessfulExit=false}`）。实测零弹窗启动、`kill -9` 后 10s 自愈。保留采集助手的会话级语义，未改 daemon 常驻。
+- 新增 `scripts/grv-doctor`：签名/实例/备份/权限/采集/免密/自启/语音质量一站式体检，`--fix` 与 `--restart`。
+- `build.sh` 兼容 Xcode 27 的 SwiftUI 宏插件新路径（自动补 `-plugin-path`）。
+
 ## 1.0.2 — 2026-11-23
 
 ### Enhanced（本仓库增强）

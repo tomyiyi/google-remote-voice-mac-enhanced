@@ -1,0 +1,139 @@
+#!/bin/bash
+# grv-doctor — Google Remote Voice 体检 / 一键修复（G9N9N 迭代版）
+# 用法：grv-doctor            只检查
+#       grv-doctor --fix      检查并修复（清理多余实例、禁用备份副本）
+#       grv-doctor --restart  重启 App
+#
+# 检查项：签名身份 / 实例唯一性 / 备份是否可误启动 / 三项权限 / root 采集 /
+#         免密提权通道 / 开机自启 / 语音链路质量
+
+APP="/Applications/Google Remote Voice.app"
+LOG="$HOME/Library/Logs/GoogleRemoteVoice/engine.log"
+BACKUP="$HOME/GRV-backups"
+BID="com.zolo1978.googleremotevoice"
+
+G='\033[32m'; R='\033[31m'; Y='\033[33m'; D='\033[2m'; N='\033[0m'
+ok(){ echo -e "  ${G}✓${N} $1"; }
+bad(){ echo -e "  ${R}✗${N} $1"; }
+warn(){ echo -e "  ${Y}!${N} $1"; }
+
+echo "── 1. 签名身份 ──"
+SIG=$(codesign -dv --verbose=4 "$APP" 2>&1)
+TEAM=$(echo "$SIG" | grep -o 'TeamIdentifier=[A-Z0-9]*' | cut -d= -f2)
+AUTH=$(echo "$SIG" | grep -o 'Authority=Apple Development[^ ]*' | head -1 | cut -d= -f2-)
+CDH=$(echo "$SIG" | grep -o 'CDHash=[0-9a-f]*' | cut -d= -f2 | cut -c1-12)
+if [ -n "$TEAM" ]; then
+  ok "证书签名 TeamID=$TEAM  CDHash=$CDH"
+  [ -n "$AUTH" ] && ok "身份: $AUTH"
+  echo -e "  ${D}→ 证书签名 = TCC 按 TeamID 匹配，重编译不掉权限${N}"
+else
+  bad "ad-hoc 签名（无 TeamID）→ 每次重编译都会掉权限"
+  warn "需要用 Apple Development 证书重新签名"
+fi
+
+echo "── 2. 实例唯一性 ──"
+PIDS=$(pgrep -f "GoogleRemoteVoice$" 2>/dev/null)
+CNT=$(echo "$PIDS" | grep -c '[0-9]')
+if [ "$CNT" -eq 1 ]; then
+  ok "只有 1 个实例 (pid $PIDS)"
+elif [ "$CNT" -eq 0 ]; then
+  warn "App 未运行"
+else
+  bad "有 $CNT 个实例同时在跑，会争抢 HID 独占"
+  echo "$PIDS" | while read -r p; do
+    [ -n "$p" ] && echo -e "    ${D}pid $p → $(ps -o comm= -p "$p" 2>/dev/null || echo '?')${N}"
+  done
+  [ "$1" = "--fix" ] && { echo "  修复中…"; for p in $PIDS; do kill -TERM "$p" 2>/dev/null; done; sleep 1; ok "已清理，交给 launchd 拉起或手动启动"; }
+fi
+
+echo "── 3. 备份副本是否可被误启动 ──"
+LIVE_BAK=$(find "$BACKUP" -maxdepth 1 -name "*.app" -type d 2>/dev/null | wc -l | tr -d ' ')
+if [ "$LIVE_BAK" -eq 0 ]; then
+  ok "所有备份已改名 .app.disabled，不会被拉起"
+else
+  bad "有 $LIVE_BAK 个 .app 备份仍可被启动（高危）"
+  [ "$1" = "--fix" ] && { for d in "$BACKUP"/*.app; do [ -d "$d" ] && mv "$d" "${d%.app}.app.disabled" && ok "已禁用 $(basename "$d")"; done; }
+fi
+
+echo "── 4. macOS 权限（读自最近一次启动日志）──"
+if [ -f "$LOG" ]; then
+  LINE=$(grep "权限检查完成" "$LOG" | tail -1)
+  if echo "$LINE" | grep -q "AX=true IM=true"; then
+    ok "$LINE"
+  else
+    bad "${LINE:-无权限检查日志}"
+    case "$LINE" in
+      *"AX=false"*) warn "辅助功能未授权 → 隐私与安全性 → 辅助功能，打开 Google Remote Voice";;
+    esac
+    case "$LINE" in
+      *"IM=false"*) warn "输入监控未授权 → 隐私与安全性 → 输入监控，打开 Google Remote Voice";;
+    esac
+  fi
+  if grep -q "state 3" "$LOG"; then
+    bad "蓝牙未授权（日志出现 state 3）→ 隐私与安全性 → 蓝牙，删掉旧条目后用 + 重新添加"
+  else
+    ok "蓝牙已授权"
+  fi
+  grep -q "tap=true" "$LOG" && ok "事件拦截 tap=true" || bad "事件拦截 tap=false（输入监控未生效）"
+  LAST=$(grep -c "无法创建事件拦截" "$LOG" 2>/dev/null); LAST=${LAST:-0}
+  [ "$LAST" -gt 0 ] && warn "本会话事件拦截失败 $LAST 次"
+else
+  warn "没有日志，App 可能从未启动"
+fi
+
+echo "── 5. root 采集链路 ──"
+if pgrep -f "GoogleRemoteCapture" >/dev/null 2>&1 || pgrep -f "grv-capture" >/dev/null 2>&1; then
+  ok "采集助手已运行（按键解码依赖它）"
+else
+  warn "采集助手未运行 → 在菜单栏图标里点「开启按键接收」"
+fi
+
+echo "── 5b. 免密提权通道 ──"
+if [ -x /usr/local/libexec/grv-capture ] && [ -f /usr/local/etc/grv-nopasswd ] && [ -f /etc/sudoers.d/grv-capture ]; then
+  ok "免密通道已装（开机零弹窗）"
+  pgrep -f "sudo -n /usr/local/libexec/grv-capture" >/dev/null 2>&1 && ok "当前正走免密路径" || warn "当前未走到免密路径（可能 helper 未更新）"
+else
+  warn "免密通道未安装 → 每次启动会弹管理员密码框"
+  echo -e "    ${D}sudo bash <repo>/install-autostart.sh${N}"
+fi
+
+echo "── 5c. 开机自启 ──"
+AG="$HOME/Library/LaunchAgents/com.zolo1978.googleremotevoice.agent.plist"
+if [ -f "$AG" ]; then
+  ok "LaunchAgent 配置存在"
+  if LIST=$(launchctl list 2>/dev/null); then
+    if echo "$LIST" | grep -q "com.zolo1978.googleremotevoice.agent"; then
+      ok "已在 launchd 注册"
+    else
+      warn "配置存在但未注册 → launchctl bootstrap gui/\$(id -u) $AG"
+    fi
+  elif pgrep -f "MacOS/GoogleRemoteVoice" >/dev/null 2>&1; then
+    ok "进程在运行（当前环境无法查询 launchd，按进程推断）"
+  else
+    warn "无法查询 launchd，且进程未运行"
+  fi
+else
+  warn "无开机自启配置 → 运行 install-autostart.sh"
+fi
+
+echo "── 6. 语音链路质量（本会话统计）──"
+if [ -f "$LOG" ]; then
+  TOTAL=$(grep -c "语音接收统计" "$LOG" 2>/dev/null); TOTAL=${TOTAL:-0}
+  ZERO=$(grep "语音接收统计" "$LOG" 2>/dev/null | grep -c "0 包 / 0.00"); ZERO=${ZERO:-0}
+  if [ "$TOTAL" -gt 0 ]; then
+    PCT=$(( ZERO * 100 / TOTAL ))
+    if [ "$PCT" -le 20 ]; then ok "$TOTAL 次语音，0 包 $ZERO 次（${PCT}%，达标）"
+    else warn "$TOTAL 次语音，0 包 $ZERO 次（${PCT}%，偏高，建议靠近 Mac 或换电池）"; fi
+  else
+    warn "本会话还没有语音记录"
+  fi
+fi
+
+if [ "$1" = "--restart" ]; then
+  echo "── 重启 App ──"
+  pkill -f "GoogleRemoteVoice$" 2>/dev/null; sleep 1
+  open -a "$APP" && ok "已启动（未装免密通道时会弹一次管理员密码框）" || bad "启动失败"
+fi
+
+echo
+echo -e "${D}提示：grv-doctor --fix 清理实例/备份；--restart 重启 App${N}"

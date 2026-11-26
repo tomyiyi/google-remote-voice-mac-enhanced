@@ -20,7 +20,16 @@ cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 # Apple Silicon build, minimum macOS 14. Intel builds are not validated.
-swiftc -O \
+# Xcode 26+ 把 macOS 的 SwiftUI 宏插件放在 platform 目录而非 toolchain 目录，
+# 默认搜索路径找不到 libSwiftUIMacros.dylib 会报 "StateMacro could not be found"。显式补上。
+MACRO_PLUGINS="/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
+if [ -d "$MACRO_PLUGINS" ]; then
+  PLUGIN_FLAGS=(-plugin-path "$MACRO_PLUGINS")
+else
+  PLUGIN_FLAGS=()
+fi
+
+swiftc -O "${PLUGIN_FLAGS[@]}" \
   -target arm64-apple-macos14.0 \
   Sources/*.swift \
   -o "$APP/Contents/MacOS/GoogleRemoteVoice"

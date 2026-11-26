@@ -70,6 +70,18 @@ final class Engine: ObservableObject {
     private var capsSent = false
     private var streaming = false
 
+    // 链路保温与开麦重试（解决「按几下才唤醒」）
+    // 调优依据：实测空闲后首键 0 包率偏高，根因是 BLE 空闲把连接间隔拉长 + 麦克风启动 0.6~1.5s。
+    // 策略是「一直焐着」：本地低延迟偏好高频重置（零空口代价），ATVV 能力请求间隔压到 6s。
+    private var lastBLEActivityAt = 0.0   // 最近一次收到遥控器任何 BLE 数据
+    private var lastLinkHintAt = 0.0      // 最近一次重置低延迟偏好
+    private var lastLinkWarmAt = 0.0      // 最近一次保温（caps 请求）
+    private var voiceRetryCount = 0       // 本次按住内已自动重开麦次数
+    private static let linkHintInterval: TimeInterval = 2.5
+    private static let linkWarmIdle: TimeInterval = 3
+    private static let linkWarmInterval: TimeInterval = 6
+    private static let voiceRetryLimit = 2
+
     // HID
     private var hidMgr: IOHIDManager?
     private var hidBufs: [UnsafeMutablePointer<UInt8>] = []
@@ -367,6 +379,8 @@ final class Engine: ObservableObject {
     }
     fileprivate func didConnect(_ p: CBPeripheral) {
         remoteConnected = true; remoteName = p.name ?? "语音遥控器"
+        let bootAt = ProcessInfo.processInfo.systemUptime
+        lastBLEActivityAt = bootAt; lastLinkHintAt = bootAt; lastLinkWarmAt = bootAt
         let n = (p.name ?? "").lowercased()
         isGoogleRemote = n.contains("chromecast") || n.contains("g9n9n")
         if isGoogleRemote { UserDefaults.standard.set(p.identifier.uuidString, forKey: "GooglePeripheralID") }
@@ -413,6 +427,7 @@ final class Engine: ObservableObject {
         }
     }
     fileprivate func didValue(_ p: CBPeripheral, uuid: CBUUID, data d: Data) {
+        lastBLEActivityAt = ProcessInfo.processInfo.systemUptime
         if uuid == RX {
             guard streaming else { return }
             let now = ProcessInfo.processInfo.systemUptime
@@ -476,6 +491,7 @@ final class Engine: ObservableObject {
         if down {
             voiceStartedAt = ProcessInfo.processInfo.systemUptime
             voiceRXCount = 0; voiceRXBegan = 0; voiceRXEnded = 0
+            voiceRetryCount = 0
             codec.reset(); dsp.reset(); applyVoiceGain(); audioBuf.removeAll(); pendingSync = nil; syncWait = 0
             streaming = true; micStreaming = config.voiceStartsMic
             if v.keycode >= KeyNames.kSpecialBase { startSpecial(v.keycode) }
@@ -607,13 +623,52 @@ final class Engine: ObservableObject {
     }
     private func googleTick() {
         let now = ProcessInfo.processInfo.systemUptime
-        if streaming, isGoogleRemote,
-           VoiceSession.audioStalled(at: now, startedAt: voiceStartedAt, lastAudioAt: voiceRXCount > 0 ? voiceRXEnded : nil) {
-            if let id = voiceSession.streamID, let dev, dev.state == .connected, let tx, dev.canSendWriteWithoutResponse {
-                dev.writeValue(Data([0x0D, id]), for: tx, type: tx.properties.contains(.write) ? .withResponse : .withoutResponse)
+        // ① 空闲链路保温：BLE 连接间隔在空闲时会被系统拉长甚至降到低占空比，
+        //    首键要等下一个 connection event 才送达，表现就是「按几下才有反应」。
+        //    这里在空闲期做两件事：重置低延迟偏好（纯本地调用，零空口流量）+
+        //    周期性发一次 ATVV 能力请求，强制产生一次双向连接事件把链路焐热。
+        if !streaming, isGoogleRemote, handshakeReady, let dev, dev.state == .connected, let tx {
+            let type: CBCharacteristicWriteType = tx.properties.contains(.write) ? .withResponse : .withoutResponse
+            let writable = (type == .withResponse || dev.canSendWriteWithoutResponse)
+            if now - lastLinkHintAt >= Self.linkHintInterval {
+                lastLinkHintAt = now
+                if let cm { _ = GoogleVoiceLink.request(central: cm, peripheral: dev, lowLatency: true) }
             }
-            voiceButton(down: false)
-            L("⚠️ 连续3秒未收到音频数据，已结束本次输入；请重新按住语音键")
+            if writable, now - lastBLEActivityAt >= Self.linkWarmIdle,
+               now - lastLinkWarmAt >= Self.linkWarmInterval {
+                lastLinkWarmAt = now
+                dev.writeValue(Data([0x0A,0x01,0x00,0x00,0x03,0x03]), for: tx, type: type)
+            }
+        }
+        // ② 开麦零包自动重试：遥控器已发 0x04 却一个音频包都不推时，
+        //    重放握手把推流拉起来，避免用户必须松手重按一次。
+        if streaming, isGoogleRemote,
+           VoiceSession.audioStalled(at: now, startedAt: voiceStartedAt,
+                                     lastAudioAt: voiceRXCount > 0 ? voiceRXEnded : nil,
+                                     timeout: voiceRXCount > 0 ? VoiceSession.streamStallTimeout
+                                                               : VoiceSession.zeroPacketTimeout) {
+            var retried = false
+            if voiceRXCount == 0, voiceRetryCount < Self.voiceRetryLimit,
+               let dev, dev.state == .connected, let tx {
+                let type: CBCharacteristicWriteType = tx.properties.contains(.write) ? .withResponse : .withoutResponse
+                if type == .withResponse || dev.canSendWriteWithoutResponse {
+                    voiceRetryCount += 1
+                    if let cm { _ = GoogleVoiceLink.request(central: cm, peripheral: dev, lowLatency: true) }
+                    dev.writeValue(Data([0x0A,0x01,0x00,0x00,0x03,0x03]), for: tx, type: type)
+                    dev.writeValue(Data([0x0C,0x00]), for: tx, type: type)
+                    voiceStartedAt = now
+                    retried = true
+                    L("⚠️ 本次按住收到 0 音包，已自动重开麦（第 \(voiceRetryCount) 次）")
+                }
+            }
+            if !retried {
+                if let id = voiceSession.streamID, let dev, dev.state == .connected, let tx, dev.canSendWriteWithoutResponse {
+                    dev.writeValue(Data([0x0D, id]), for: tx, type: tx.properties.contains(.write) ? .withResponse : .withoutResponse)
+                }
+                voiceButton(down: false)
+                L(String(format: "⚠️ 连续 %.1f 秒未收到音频数据，已结束本次输入；请重新按住语音键",
+                         voiceRXCount > 0 ? VoiceSession.streamStallTimeout : VoiceSession.zeroPacketTimeout))
+            }
         }
         if streaming, isGoogleRemote, let dev, dev.state == .connected, let tx {
             let type: CBCharacteristicWriteType = tx.properties.contains(.write) ? .withResponse : .withoutResponse
@@ -970,6 +1025,18 @@ final class Engine: ObservableObject {
         }
     }
     private var heldMods: [CGKeyCode] = []
+    // fn 不是普通按键：真实硬件按下时系统发的是 flagsChanged（带 maskSecondaryFn 标记），
+    // 没有这个标记，微信输入法「按住说话」、系统听写等热键一律收不到。
+    private func postFn(_ down: Bool, extra: CGEventFlags) {
+        guard let e = CGEvent(source: evSrc) else { return }
+        e.type = .flagsChanged
+        e.setIntegerValueField(.keyboardEventKeycode, value: 0x3F)
+        var f = extra
+        if down { f.insert(.maskSecondaryFn) }
+        e.flags = f
+        e.setIntegerValueField(.eventSourceUserData, value: kSyntheticMarker)
+        e.post(tap: .cghidEventTap)
+    }
     private func postRaw(_ code: CGKeyCode, down: Bool, flags: CGEventFlags, autorepeat: Bool = false) {
         guard let e = CGEvent(keyboardEventSource: evSrc, virtualKey: code, keyDown: down) else { return }
         e.flags = flags
@@ -983,6 +1050,7 @@ final class Engine: ObservableObject {
         if shift { flags.insert(.maskShift) }
         if opt { flags.insert(.maskAlternate) }
         if ctrl { flags.insert(.maskControl) }
+        if code == 0x3F { postFn(down, extra: flags); return }
         let ownFlag = Self.modFlag(code)
         if down {
             if autorepeat {

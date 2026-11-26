@@ -23,9 +23,14 @@ struct VoiceSession {
         sentCount += 1
         return Data([0x0E, streamID])
     }
-    static func audioStalled(at now: TimeInterval, startedAt: TimeInterval, lastAudioAt: TimeInterval?) -> Bool {
+    /// 零包判定要快（用户已经等不起了），停流判定可以慢（避免正常抖动被误杀）。
+    static let zeroPacketTimeout: TimeInterval = 1.2
+    static let streamStallTimeout: TimeInterval = 3.0
+
+    static func audioStalled(at now: TimeInterval, startedAt: TimeInterval,
+                             lastAudioAt: TimeInterval?, timeout: TimeInterval) -> Bool {
         let reference = lastAudioAt ?? startedAt
-        return !now.isFinite || !reference.isFinite || now - reference >= 3
+        return !now.isFinite || !reference.isFinite || now - reference >= timeout
     }
     mutating func stop() {
         streamID = nil

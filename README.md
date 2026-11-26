@@ -40,6 +40,15 @@
 >
 > **一体安装**：从 [Releases](../../releases) 下载 `GoogleRemoteVoice-Enhanced-*.pkg` 双击安装，再照 [一体安装指南](docs/ALLINONE.md) 与 [豆包配置](docs/DOUBAO.md) 设置。源码构建见[快速开始](#快速开始)。
 
+---
+
+> **🍊 本 fork：v1.1.0-g9n9n（实机迭代版）**：基于上游 1.0.2，针对 **G9N9N 遥控器 + 微信输入法「按住说话」** 修好五类实机问题：掉线重连后普通按键全失效、Fn 热键不触发、呼叫要按几下、权限反复掉、开机不自启且每次弹密码。
+>
+> - **开机即用**：`sudo bash install-autostart.sh` 一次配置 → 登录自启 + 崩溃自愈 + 零密码弹窗。
+> - **实测**：零包率 40% → 0%，语音 62.4–62.9 包/秒，`kill -9` 后 10 秒自动恢复。
+> - **排障**：`bash scripts/grv-doctor`（`--fix` 自动修实例/备份）。
+> - 详情与卸载步骤见 [docs/G9N9N-ITERATION.md](docs/G9N9N-ITERATION.md)，变更见 [CHANGELOG](CHANGELOG.md)。
+
 <table>
 <tr>
 <td width="33%" valign="top">
@@ -59,7 +68,7 @@
 
 <br>
 
-> **开始前**：当前为 1.0.2 版，支持已验证的 Chromecast Voice Remote（G9N9N 家族）与 Apple Silicon Mac（macOS 14+，实测 15.8.2 与 26.5.1/26.6）。普通按键接收需要单独安装 Apple PacketLogger 并完成管理员授权；[先看兼容性](#兼容性)。
+> **开始前**：本 fork 为 **1.1.0-g9n9n**（基于上游 1.0.2），支持已验证的 Chromecast Voice Remote（G9N9N 家族，VID 0x18D1 / PID 0x9450 / 固件 0.0.1）与 Apple Silicon Mac（macOS 14+，实测 15.8.2、26.5.1/26.6、27.2.1）。普通按键接收需要单独安装 Apple PacketLogger；配置免密自启后无需每次输入管理员密码。[先看兼容性](#兼容性)。
 
 ## 演示视频
 
