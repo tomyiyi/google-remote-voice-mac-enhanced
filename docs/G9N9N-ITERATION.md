@@ -1,6 +1,6 @@
-# G9N9N 实机迭代说明（v1.1.0-g9n9n）
+# G9N9N 实机迭代说明（v1.4.0-g9n9n）
 
-本 fork 从 `x402spark-jpg/google-remote-voice-mac-enhanced` v1.0.2 分出，只做一件事：把上游项目在 **G9N9N / Chromecast Voice Remote（VID `0x18D1` / PID `0x9450` / 固件 `0.0.1`）** 上的实机链路，从「能用」调到「开机即用、零弹窗、崩溃自愈」。
+本 fork 从 `x402spark-jpg/google-remote-voice-mac-enhanced` v1.0.2 分出，只做一件事：把上游项目在 **G9N9N / Chromecast Voice Remote（VID `0x18D1` / PID `0x9450` / 固件 `0.0.1`）** 上的实机链路，从「能用」调到「关机/重启/休眠三场景全自动、零弹窗、崩溃自愈」。
 
 上游的协议实现与许可证完整保留；本文件只记录增量。
 
@@ -15,15 +15,17 @@
 | 虚拟麦克风 | Remote Buddy Mic（USB-transport）；BlackHole 为可选替代 |
 | 权限 | 辅助功能 / 输入监控 / 蓝牙 |
 
-## 本版修复的五个问题
+## 本版修复的七个问题
 
 | # | 现象 | 根因 | 改动 |
 |---|---|---|---|
 | 1 | 只有语音键有效，方向键/返回键全部静默失效 | BLE 重连后连接句柄变化（实测 `0x4A → 0x4C → 0x4E`），PacketLogger 不补发 `Connected:` 行，解码器用 `connection == handle` 做闸门，把后续全部按键丢弃 | `Sources/GoogleCaptureCore.swift`：设备身份由设备名锁定，跟随最新句柄；旧句柄的断开事件不再清掉新链路 |
 | 2 | 微信输入法不弹出「按住说话」 | Fn 键不是普通按键，必须是带 `kCGEventFlagMaskSecondaryFn` 的 `flagsChanged` 事件 | `Sources/Engine.swift`：新增 `postFn()`，`keycode == 0x3F` 走 `flagsChanged` + SecondaryFn |
-| 3 | 「按几下才有反应」、呼叫慢 | BLE 空闲后连接间隔被拉长；麦克风启动需 0.6–1.5s；原零包判定硬编码 3s | `Sources/VoiceSession.swift` 拆分零包/停流超时（1.2s / 3.0s）；`Engine.swift` 空闲保温（3s 后每 6s 一次 ATVV 能力请求，2.5s 重置低延迟偏好），零包最多自动重开麦 2 次 |
+| 3 | 「按几下才有反应」、呼叫慢 | BLE 空闲后连接间隔被拉长；麦克风启动需 0.6–1.5s；原零包判定硬编码 3s | `Sources/VoiceSession.swift` 拆分零包/停流超时（1.2s / 3.0s）；`Engine.swift` 空闲保温（每 4s 一次 ATVV 能力请求；低延迟偏好 **v1.4.0 起改为 15s** 一次，见第 7 条），零包最多自动重开麦 2 次 |
 | 4 | 权限反复「自己掉」 | `~/GRV-backups` 里的旧副本被重新拉起，同 bundle id 争抢 HID 独占，事件被旧实例截走 | `Sources/main.swift` 加单实例锁：已有实例直接退出；备份改 `.app.disabled` |
 | 5 | 每次启动弹管理员密码框、重启后不启动 | 采集助手需要 root；项目原本没有开机自启 | `Sources/GoogleCapture.swift` 增加 `sudo -n` 免密分流；新增 `install-autostart.sh` 与 LaunchAgent，**保留会话级采集语义**（不改 daemon 常驻） |
+| 6 | **休眠唤醒后需手动点"开始接收"** | 休眠导致 root helper (`grv-capture`) 进程挂掉，LaunchAgent 只管主 App，helper 无自愈机制 | `Sources/Engine.swift` `googleTick()` 新增 helper 存活检查（每 5s）：免密通道就绪且 `pgrep grv-capture` 无进程时，`sudo -n /usr/local/libexec/grv-capture` 无感拉起 |
+| 7 | **每 46 秒周期性断连重连**（24h 1902 次） | `setDesiredConnectionLatency` 每次调用都会真的发起一次 LE 连接参数更新，这批样机固件从不接受；原实现每秒发一次 → 栈每秒重试一次被拒的参数更新，最终拖断链路（45 次 ≈ 46s） | `Engine.swift` `linkHintInterval` 1.0s → 15.0s；`等待遥控器重连` 日志降噪；helper 拉起改指数退避 + 熔断 |
 | 附 | Xcode 27 编译报 `StateMacro could not be found` | SwiftUI 宏插件被移到 platform 目录 | `build.sh` 自动探测并补 `-plugin-path` |
 
 ## 实测结果
@@ -32,6 +34,7 @@
 - 空闲 7 分钟后首按（深度休眠冷启动）**5/5 正常**，包括 21 包 / 0.33 秒的极短按压。
 - `kill -9` 主进程后，launchd **10 秒内自动拉起**；重启后 `AX=true IM=true tap=true`、语音握手完成、**零密码弹窗**。
 - 方向键解码恢复，事件流可稳定看到 `[方向 上] → ↑`、`[返回] → Delete`。
+- **休眠/唤醒自动恢复**：合盖休眠 30min 后开盖，**5s 内 helper 自动重建**，14 键 + 语音即时响应，全程无需人工干预。
 
 ## 安装与自动化
 

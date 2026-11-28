@@ -4,11 +4,13 @@
 #       grv-doctor --fix      检查并修复（清理多余实例、禁用备份副本）
 #       grv-doctor --restart  重启 App
 #
-# 检查项：签名身份 / 实例唯一性 / 备份是否可误启动 / 三项权限 / root 采集 /
-#         免密提权通道 / 开机自启 / 语音链路质量
+# 检查项：签名与证书有效期 / 实例唯一性 / 备份是否可误启动 / 三项权限 / root 采集 /
+#         免密提权通道（含作用域） / 开机自启 / 语音链路质量 / 掉线重连抖动 /
+#         日志体积与原始捕获隐私
 
 APP="/Applications/Google Remote Voice.app"
 LOG="$HOME/Library/Logs/GoogleRemoteVoice/engine.log"
+ERRLOG="$HOME/Library/Logs/GoogleRemoteVoice/launchd.err.log"
 BACKUP="$HOME/GRV-backups"
 BID="com.zolo1978.googleremotevoice"
 
@@ -29,6 +31,28 @@ if [ -n "$TEAM" ]; then
 else
   bad "ad-hoc 签名（无 TeamID）→ 每次重编译都会掉权限"
   warn "需要用 Apple Development 证书重新签名"
+fi
+# 证书有效期：Apple Development 证书有效期约 1 年，到期后重编译会换 cdhash，
+# TCC 权限整批失效（故障 #4 原地复发）。这一项之前没有任何地方在盯。
+if [ -n "$AUTH" ]; then
+  END=$(security find-certificate -c "$AUTH" -p 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+  DAYS=$(python3 -c 'import sys,datetime
+try:
+    d=datetime.datetime.strptime(sys.argv[1].strip(),"%b %d %H:%M:%S %Y %Z")
+    print((d-datetime.datetime.utcnow()).days)
+except Exception:
+    print("unknown")' "$END" 2>/dev/null)
+  if [ -z "$DAYS" ] || [ "$DAYS" = "unknown" ]; then
+    warn "读不到证书到期时间（$END）"
+  elif [ "$DAYS" -lt 0 ]; then
+    bad "证书已过期 $((-DAYS)) 天 → 任何重编译都会再现「权限自己掉」"
+  elif [ "$DAYS" -lt 30 ]; then
+    bad "证书仅剩 ${DAYS} 天 → 到期前后务必先续期再编译"
+  elif [ "$DAYS" -lt 90 ]; then
+    warn "证书剩余 ${DAYS} 天，建议排期续期（Xcode → Settings → Accounts）"
+  else
+    ok "证书剩余 ${DAYS} 天"
+  fi
 fi
 
 echo "── 2. 实例唯一性 ──"
@@ -92,6 +116,12 @@ echo "── 5b. 免密提权通道 ──"
 if [ -x /usr/local/libexec/grv-capture ] && [ -f /usr/local/etc/grv-nopasswd ] && [ -f /etc/sudoers.d/grv-capture ]; then
   ok "免密通道已装（开机零弹窗）"
   pgrep -f "sudo -n /usr/local/libexec/grv-capture" >/dev/null 2>&1 && ok "当前正走免密路径" || warn "当前未走到免密路径（可能 helper 未更新）"
+  # 作用域：只允许那一个 root 二进制，绝不能出现 ALL（等于给全机开零密码提权）
+  if grep -vE '^[[:space:]]*#' /etc/sudoers.d/grv-capture 2>/dev/null | grep -E 'NOPASSWD:' | grep -q 'ALL'; then
+    bad "sudoers 作用域过宽（含 ALL）→ 建议改成只授权 /usr/local/libexec/grv-capture"
+  else
+    ok "sudoers 仅授权单一绝对路径（最小权限）"
+  fi
 else
   warn "免密通道未安装 → 每次启动会弹管理员密码框"
   echo -e "    ${D}sudo bash <repo>/install-autostart.sh${N}"
@@ -116,17 +146,129 @@ else
   warn "无开机自启配置 → 运行 install-autostart.sh"
 fi
 
-echo "── 6. 语音链路质量（本会话统计）──"
-if [ -f "$LOG" ]; then
-  TOTAL=$(grep -c "语音接收统计" "$LOG" 2>/dev/null); TOTAL=${TOTAL:-0}
-  ZERO=$(grep "语音接收统计" "$LOG" 2>/dev/null | grep -c "0 包 / 0.00"); ZERO=${ZERO:-0}
-  if [ "$TOTAL" -gt 0 ]; then
-    PCT=$(( ZERO * 100 / TOTAL ))
-    if [ "$PCT" -le 20 ]; then ok "$TOTAL 次语音，0 包 $ZERO 次（${PCT}%，达标）"
-    else warn "$TOTAL 次语音，0 包 $ZERO 次（${PCT}%，偏高，建议靠近 Mac 或换电池）"; fi
+echo "── 6. 蓝牙掉线重连抖动 ──"
+if [ -f "$ERRLOG" ]; then
+  PIDN=$(pgrep -f 'GoogleRemoteVoice$' 2>/dev/null | head -1)
+  ETSTR=$(ps -o etime= -p "${PIDN}" 2>/dev/null | tr -d ' ')   # BSD ps 没有 etimes，只有 etime（[D-]hh:mm:ss）
+  read -r RUNTIME H24 MED <<<"$(python3 -c '
+import re,sys,datetime
+f=sys.argv[1]
+def secs(t):
+    if not t: return 0
+    days=0
+    if "-" in t:
+        d,t=t.split("-",1)
+        days=int(d)
+    p=t.split(":")
+    if len(p)==3: h,m,s=p
+    elif len(p)==2: h,m,s=0,p[0],p[1]
+    else: h,m,s=0,0,p[0]
+    return days*86400+int(h)*3600+int(m)*60+int(float(s))
+up=secs(sys.argv[2])
+now=datetime.datetime.now(); rows=[]
+for l in open(f,encoding="utf-8",errors="ignore"):
+    m=re.match(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})",l)
+    if m and "等待遥控器重连" in l:
+        rows.append(datetime.datetime.strptime(m.group(1),"%Y-%m-%d %H:%M:%S"))
+since=now-datetime.timedelta(seconds=up) if up>0 else now-datetime.timedelta(hours=1)
+run=[t for t in rows if t>=since]
+h24=[t for t in rows if (now-t).total_seconds()<=86400]
+gaps=sorted((run[i+1]-run[i]).total_seconds() for i in range(len(run)-1))
+print(len(run), len(h24), int(gaps[len(gaps)//2]) if gaps else 0)
+' "$ERRLOG" "${ETSTR}" 2>/dev/null)"
+  if [ -z "$RUNTIME" ]; then
+    warn "无法统计掉线次数（${ERRLOG} 不可读）"
+  elif [ "$RUNTIME" -le 3 ]; then
+    ok "本次运行（${ETSTR:-?}）掉线 ${RUNTIME} 次（正常）｜24h 累计 ${H24} 次含旧版本历史"
+  elif [ "$RUNTIME" -le 20 ]; then
+    warn "本次运行掉线 ${RUNTIME} 次，中位间隔 ${MED}s（偏密）"
   else
-    warn "本会话还没有语音记录"
+    bad "本次运行掉线 ${RUNTIME} 次，约每 ${MED}s 一次 → 链路被持续争用；先确认 linkHintInterval 没被改回 1s"
   fi
+  echo -e "  ${D}判定用「本次运行」，因为 24h 数字混合了修复前的历史，会长期显示为红。${N}"
+else
+  warn "没有 launchd.err.log，无法评估掉线抖动"
+fi
+
+echo "── 7. 语音链路实测（全量日志口径）──"
+if [ -f "$LOG" ]; then
+  read -r NSAMP P50 P90 SESS ZERO <<<"$(python3 -c '
+import re,statistics,sys
+first=[];sess=0;zero=0
+for l in open(sys.argv[1],encoding="utf-8",errors="ignore"):
+    m=re.search(r"首包 (\d+\.\d+)s",l)
+    if m: first.append(float(m.group(1)))
+    m=re.search(r"语音接收统计：(\d+) 包",l)
+    if m:
+        sess+=1
+        if int(m.group(1))==0: zero+=1
+first.sort()
+def q(p):
+    return first[min(len(first)-1,int(round(p*(len(first)-1))))] if first else 0
+zr=int(zero*100/max(1,sess))
+print(len(first), f"{statistics.median(first):.3f}" if first else "0", f"{q(.9):.3f}" if first else "0", sess, zr)
+' "$LOG" 2>/dev/null)"
+  if [ -n "$SESS" ] && [ "$SESS" -gt 0 ]; then
+    ok "首包延迟 P50 ${P50}s / P90 ${P90}s（样本 ${NSAMP}）"
+    if [ "$ZERO" -le 5 ]; then
+      ok "${SESS} 次语音，零包 ${ZERO}%（达标）"
+    elif [ "$ZERO" -le 15 ]; then
+      warn "${SESS} 次语音，零包 ${ZERO}%（偏高，注意短按或链路空窗）"
+    else
+      bad "${SESS} 次语音，零包 ${ZERO}% → 自动重开麦基本无效，需查 0x04 后遥控器是否真推流"
+    fi
+  else
+    warn "日志里还没有语音会话记录"
+  fi
+else
+  warn "没有 engine.log"
+fi
+
+echo "── 8. 日志体积与原始捕获隐私 ──"
+for f in "$LOG" "$ERRLOG"; do
+  [ -f "$f" ] || continue
+  MB=$(( $(stat -f%z "$f" 2>/dev/null || echo 0) / 1048576 ))
+  LINES=$(wc -l < "$f" 2>/dev/null | tr -d ' ')
+  if [ "$MB" -ge 5 ]; then
+    warn "$(basename "$f") ${MB}MB / ${LINES} 行 → 建议 grv-doctor --fix 轮转"
+  else
+    ok "$(basename "$f") ${MB}MB / ${LINES} 行"
+  fi
+done
+RAW=$(ls -1 /tmp/raw-keys*.txt /tmp/grv-*.log 2>/dev/null | head -5)
+if [ -n "$RAW" ]; then
+  PERM=$(stat -f'%Sp' $RAW 2>/dev/null | sort -u | tr '\n' ' ')
+  warn "/tmp 仍有原始捕获（含语音/按键明文）：$(echo "$RAW" | tr '\n' ' ')"
+  echo -e "  ${D}权限：${PERM}→ 建议 chmod 600，用完即删；--fix 会一并清理${N}"
+else
+  ok "/tmp 无遗留原始捕获"
+fi
+
+echo "── 9. 遥控器电量读数 ──"
+BATT=$(log show --last 3m --predicate 'process == "bluetoothd"' --style compact 2>/dev/null \
+       | grep "CBPowerSource" | grep -o "Battery [-0-9]*%" | tail -1)
+if [ -n "$BATT" ]; then
+  VAL=${BATT#Battery }; VAL=${VAL%\%}
+  if [ "$VAL" -lt 0 ] || [ "$VAL" -gt 100 ]; then
+    warn "系统读数 ${BATT}（越界，不可信）"
+    echo -e "  ${D}该批次固件按 0–255 刻度报电量，HID 规范要 0–100：0xA8(168) 被按有符号解析成 −88。${N}"
+    echo -e "  ${D}换电池的判据别用系统读数，看行为：按键变迟钝/首包变慢/偶发掉连 才是该换的信号。${N}"
+  else
+    ok "系统读数 ${BATT}（在有效区间内）"
+  fi
+else
+  warn "近 3 分钟没有电量上报（遥控器可能未连接或蓝牙日志受限）"
+fi
+
+if [ "$1" = "--fix" ]; then
+  echo "── 附带修复：日志轮转 ──"
+  for f in "$LOG" "$ERRLOG"; do
+    [ -f "$f" ] || continue
+    [ "$(stat -f%z "$f" 2>/dev/null || echo 0)" -ge 5242880 ] || continue
+    mv "$f" "$f.$(date +%Y%m%d-%H%M%S).old" && : > "$f" && ok "已轮转 $(basename "$f")"
+  done
+  find "$HOME/Library/Logs/GoogleRemoteVoice" -name "*.old" -mtime +7 -delete 2>/dev/null
+  rm -f /tmp/raw-keys*.txt /tmp/grv-*.log 2>/dev/null && ok "已清理 /tmp 原始捕获"
 fi
 
 if [ "$1" = "--restart" ]; then

@@ -63,6 +63,20 @@ final class Engine: ObservableObject {
     private let engine = AVAudioEngine()
     private var srcNode: AVAudioSourceNode!
 
+    // Helper liveness (sleep/wake recovery)
+    private var lastHelperCheckAt = 0.0
+    private static let helperCheckInterval: TimeInterval = 5.0
+    // v1.4.0：拉起退避与熔断。原来的「每 5s 盲拉一次」在 helper 反复崩溃时
+    // 会变成「每 5 秒 fork 一个 root 进程」的死循环（CPU / 日志 / 电量三重浪费）。
+    private var helperMissCount = 0            // 连续探测不到 helper 的次数
+    private var lastHelperSpawnAt = 0.0        // 上一次真正尝试拉起的时刻
+    private var helperGiveUpLogged = false      // 熔断后只提示一次
+    private static let helperMaxBackoff: TimeInterval = 60
+    private static let helperGiveUpThreshold = 6
+    // 「等待遥控器重连」累计次数（日志降噪用，见 handleRecord）
+    private var reconnectNoiseCount = 0
+    private let helperPath = GoogleCapture.privilegedHelperPath
+
     // BLE
     private var cm: CBCentralManager!
     private var dev: CBPeripheral?
@@ -84,7 +98,11 @@ final class Engine: ObservableObject {
     private var atvvPressAt = 0.0         // ATVV 0x04 到达时刻（发 Fn 的触发点）
     private var micRequestAt = 0.0        // 遥控器 0x08 开麦请求到达时刻（App 回 0x0C00 后才推流）
     // 「一直焐着」：hint 纯本地零空口代价可高频；warm 会产生空口流量，适度加密但仍错开音频。
-    private static let linkHintInterval: TimeInterval = 1.0
+    // v1.4.0 实测修正：hint 并非「零代价」。bluetoothd 日志显示每发一次 setDesiredConnectionLatency，
+    // 栈就会发起一次 LE 连接参数更新（min10/max30/latency0/timeout2000），而这批样机固件从不接受，
+    // 于是形成「每 1.04s 重试一次」的永久循环——45 次失败 ≈ 46s，与实测的 46s 断连周期高度吻合。
+    // 因此把 hint 从 1s 拉到 15s（仍远高于原「按几下才唤醒」的体感阈值），先隔离这个变量。
+    private static let linkHintInterval: TimeInterval = 15.0
     private static let linkWarmIdle: TimeInterval = 2
     private static let linkWarmInterval: TimeInterval = 4
     private static let voiceRetryLimit = 2
@@ -604,7 +622,18 @@ final class Engine: ObservableObject {
             // connected 只是刷新连接绑定：seize 由助手持有，跨连接持续有效，这里不能清除。
             if record.kind != "connected" { helperSeize = false }
             releaseGoogleButtons()
-            if !record.message.isEmpty { L(record.message) }
+            if !record.message.isEmpty {
+                if record.kind == "disconnected" {
+                    // 实测这台 G9N9N 每 ~46s 掉线重连一次（50h 内 2678 次）。逐条落盘会把
+                    // launchd.err.log 撑到 3MB/2 天且毫无信息增益，这里只记前 3 次与每 10 次。
+                    reconnectNoiseCount += 1
+                    if reconnectNoiseCount <= 3 || reconnectNoiseCount % 10 == 0 {
+                        L("\(record.message)（本会话第 \(reconnectNoiseCount) 次掉线重连）")
+                    }
+                } else {
+                    L(record.message)
+                }
+            }
         case "ready": L(record.message)
         default: break
         }
@@ -720,6 +749,62 @@ final class Engine: ObservableObject {
             guard ![0x36,0x37,0x38,0x3C,0x3A,0x3D,0x3B,0x3E,0x39,0x3F].contains(mapping.keycode) else { continue }
             sendMapping(mapping, down: true, repeatKey: true); repeated.insert(mapping.actionID)
             googleRepeatAt[button] = now + 0.08
+        }
+
+        // ③ Helper 存活检查：休眠唤醒后 root helper (grv-capture) 会挂掉，LaunchAgent 只管主 App，
+        //     这里每 5s 用 sudo -n 无感拉起，复用既有免密通道（Option B：无新权限、零弹窗）。
+        if googleCapture.active, !googleTestMode, now - lastHelperCheckAt >= Self.helperCheckInterval {
+            lastHelperCheckAt = now
+            // 指数退避：5s → 10s → 20s → 40s → 60s 封顶；helper 一旦被探测到在运行就归零。
+            let misses = helperMissCount
+            let giveUpAt = Self.helperGiveUpThreshold
+            let backoff = min(Self.helperMaxBackoff,
+                              Self.helperCheckInterval * pow(2, Double(min(misses, 6))))
+            let maySpawn = (now - lastHelperSpawnAt) >= backoff
+            let alreadyGaveUp = helperGiveUpLogged
+            let passwordless = GoogleCapture.hasPasswordlessSudo
+            let spawnAt = now
+            Task.detached { [weak self, helperPath] in
+                // 先探测：免密通道就绪且 helper 未在运行
+                let check = Process()
+                check.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+                check.arguments = ["-f", "grv-capture"]
+                check.standardOutput = FileHandle.nullDevice
+                check.standardError = FileHandle.nullDevice
+                try? check.run()
+                check.waitUntilExit()
+                let helperRunning = (check.terminationStatus == 0)
+
+                if helperRunning {
+                    await MainActor.run {
+                        self?.helperMissCount = 0
+                        self?.helperGiveUpLogged = false
+                    }
+                    return
+                }
+                await MainActor.run { self?.helperMissCount += 1 }
+                // 熔断：连续多轮都拉不起来，说明是配置/权限问题而非「睡眠唤醒掉线」，
+                // 继续盲拉只会拖垮系统，这里停手并明确提示用户。
+                if misses >= giveUpAt {
+                    if !alreadyGaveUp {
+                        await MainActor.run {
+                            self?.helperGiveUpLogged = true
+                            self?.L("⚠️ 采集助手连续 \(misses + 1) 轮未拉起，已停止自动重启；请在菜单栏重新「开启按键接收」，或运行 grv-doctor 排查")
+                        }
+                    }
+                    return
+                }
+                guard maySpawn, passwordless else { return }
+                await MainActor.run { self?.lastHelperSpawnAt = spawnAt }
+                let start = Process()
+                start.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+                start.arguments = ["-n", helperPath]
+                start.standardOutput = FileHandle.nullDevice
+                start.standardError = FileHandle.nullDevice
+                start.currentDirectoryURL = URL(fileURLWithPath: "/tmp")
+                try? start.run()
+                // 不等待；helper 会自行初始化并重新连接 PacketLogger
+            }
         }
     }
     func shutdown() {
